@@ -1,27 +1,25 @@
+from copy import copy
 from typing import List, Optional, Tuple, Any, Dict
 
 import torch
 from torch.utils.data import DataLoader, Dataset, Subset
-from torchvision.transforms import Compose
 import yaml
 from pathlib import Path
 
 from . import transforms
 from .dataset import PressureDataset
-from .pdebench_adapter import PDEBenchDataset, PDEBenchDataLoader
 from .reynolds_dataset import ReynoldsFlowDataset, create_reynolds_loaders
 
 
 class CustomSubset(Subset):
-    def __init__(self, dataset, indices, transform=None):
-        super().__init__(dataset, indices)
-        self.transform = transform
+    """Share tensors across splits, but transform only training images before flattening."""
 
-    def __getitem__(self, idx):
-        in_press, pressure, time_step = self.dataset[self.indices[idx]]
-        if self.transform:
-            in_press, pressure = self.transform((in_press, pressure))
-        return in_press, pressure, time_step
+    def __init__(self, dataset, indices, transform=None):
+        if transform is not None:
+            dataset = copy(dataset)
+            dataset.transform = transform
+        # Use Subset's scalar and batched indexing paths consistently.
+        super().__init__(dataset, indices)
 
 
 def collate_fn(batch: List[Optional[Any]]) -> Optional[Any]:
@@ -40,7 +38,8 @@ def collate_fn(batch: List[Optional[Any]]) -> Optional[Any]:
 
 
 def get_loaders(
-    data_path: str, batch_size: int, use_augmentation: bool = False, crop_size: Optional[Tuple[int, int]] = None
+    data_path: str, batch_size: int, use_augmentation: bool = False,
+    crop_size: Optional[Tuple[int, int]] = None, num_workers: int = 6,
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
     """Creates and returns data loaders for training, validation, and testing.
 
@@ -52,16 +51,7 @@ def get_loaders(
     Returns:
         A tuple containing the training, validation, and test data loaders.
     """
-    train_transform = None
-    if use_augmentation:
-        train_transform = Compose(
-            [
-                transforms.RandomFlip(),
-                transforms.RandomRotate(),
-                transforms.AddGaussianNoise(std=0.01),
-                transforms.RandomCrop(crop_size if crop_size else (128, 128)),
-            ]
-        )
+    train_transform = transforms.PressureAugmentation(crop_size) if use_augmentation else None
 
     full_dataset = PressureDataset(data_path)
 
@@ -79,42 +69,15 @@ def get_loaders(
     valid_dataset = CustomSubset(full_dataset, valid_indices, transform=None)
     test_dataset = CustomSubset(full_dataset, test_indices, transform=None)
 
-    # Get optimized settings
-    num_workers = 6
-    pin_memory = torch.cuda.is_available()
-    persistent_workers = num_workers > 0
-    
-    # 优化的DataLoader配置
-    extra_loader_kwargs = {
-        'prefetch_factor': 2,
-        'drop_last': True,  # 关键：固定batch_size，避免最后一个小批次
+    options = {
+        "num_workers": num_workers,
+        "pin_memory": torch.cuda.is_available(),
+        "persistent_workers": num_workers > 0,
+        "collate_fn": collate_fn,
     }
-
-    train_loader = DataLoader(
-        train_dataset, batch_size=batch_size, shuffle=True, 
-        num_workers=num_workers, pin_memory=pin_memory,
-        persistent_workers=persistent_workers, collate_fn=collate_fn,
-        **extra_loader_kwargs
-    )
-    
-    # 验证和测试集保持drop_last=False以使用全部数据
-    eval_loader_kwargs = {
-        'prefetch_factor': 2,
-        'drop_last': False,
-    }
-    
-    valid_loader = DataLoader(
-        valid_dataset, batch_size=batch_size, shuffle=False,
-        num_workers=num_workers, pin_memory=pin_memory,
-        persistent_workers=persistent_workers, collate_fn=collate_fn,
-        **eval_loader_kwargs
-    )
-    test_loader = DataLoader(
-        test_dataset, batch_size=batch_size, shuffle=False,
-        num_workers=num_workers, pin_memory=pin_memory,
-        persistent_workers=persistent_workers, collate_fn=collate_fn,
-        **eval_loader_kwargs
-    )
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, drop_last=True, **options)
+    valid_loader = DataLoader(valid_dataset, batch_size=batch_size, **options)
+    test_loader = DataLoader(test_dataset, batch_size=batch_size, **options)
 
     return train_loader, valid_loader, test_loader
 
@@ -136,6 +99,8 @@ def get_pdebench_loaders(
     Returns:
         训练、验证、测试数据加载器的元组
     """
+    from .pdebench_adapter import PDEBenchDataset
+
     # 获取PDEBench配置
     pdebench_config = config.get('pdebench', {})
     pde_configs = pdebench_config.get('pde_configs', {})
@@ -159,10 +124,7 @@ def get_pdebench_loaders(
     # 数据变换
     train_transform = None
     if use_augmentation:
-        train_transform = Compose([
-            transforms.AddGaussianNoise(std=0.01),
-            # PDEBench数据通常不需要空间变换
-        ])
+        train_transform = transforms.AddGaussianNoise(std=0.01)
     
     # 创建数据集
     train_dataset = PDEBenchDataset(
@@ -297,6 +259,7 @@ def get_adaptive_loaders(
     data_path = config.get('data', {}).get('path')
     batch_size = config.get('data', {}).get('batch_size', 128)
     use_augmentation = config.get('data', {}).get('use_augmentation', False)
-    crop_size = tuple(config.get('data', {}).get('crop_size', [128, 128]))
+    crop_size = config.get('data', {}).get('crop_size')
     
-    return get_loaders(data_path, batch_size, use_augmentation, crop_size)
+    num_workers = config.get('data', {}).get('num_workers', 6)
+    return get_loaders(data_path, batch_size, use_augmentation, crop_size, num_workers)

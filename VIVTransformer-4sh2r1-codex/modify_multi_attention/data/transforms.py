@@ -185,3 +185,26 @@ class ToTensor:
         """
         in_press, pressure = sample
         return torch.from_numpy(in_press).float(), torch.from_numpy(pressure).float()
+
+
+class PressureAugmentation:
+    """Transform paired fields before flattening, preserving model input/output sizes."""
+
+    def __init__(self, crop_size=None):
+        self.flip = RandomFlip()
+        self.rotate = RandomRotate()
+        self.noise = AddGaussianNoise(std=0.01)
+        self.crop = RandomCrop(tuple(crop_size)) if crop_size is not None else None
+
+    def __call__(self, sample):
+        pair = self.rotate(self.flip(sample))
+        if self.crop is not None:
+            # The fixed-size pressure model requires the same dimensions on
+            # train, validation and test splits even when a crop is requested.
+            pair = tuple(
+                torch.nn.functional.interpolate(
+                    field[None, None], size=original.shape[-2:], mode="bilinear", align_corners=False
+                )[0, 0]
+                for field, original in zip(self.crop(pair), sample)
+            )
+        return self.noise(pair)

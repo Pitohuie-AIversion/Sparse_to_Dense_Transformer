@@ -50,9 +50,11 @@ class ReynoldsFlowDataset(Dataset):
     
     def _load_data(self):
         """加载数据文件"""
+        self.time_steps = None
+        self.reynolds_numbers = None
         if self.data_path.suffix == '.pt':
             # PyTorch tensor文件
-            data = torch.load(self.data_path)
+            data = torch.load(self.data_path, map_location="cpu")
             if isinstance(data, dict):
                 # 假设数据保存为字典格式
                 self.input_data = data.get('input_pressure', data.get('in_pressure'))
@@ -69,27 +71,38 @@ class ReynoldsFlowDataset(Dataset):
             with h5py.File(self.data_path, 'r') as f:
                 self.input_data = torch.from_numpy(f['input_pressure'][:])
                 self.output_data = torch.from_numpy(f['output_pressure'][:])
-                self.reynolds_numbers = f.get('reynolds_numbers', None)
-                self.time_steps = f.get('time_steps', None)
+                # Metadata must outlive the file, including in spawned workers.
+                if "reynolds_numbers" in f:
+                    self.reynolds_numbers = f["reynolds_numbers"][()]
+                if "time_steps" in f:
+                    self.time_steps = f["time_steps"][()]
         else:
             raise ValueError(f"不支持的文件格式: {self.data_path.suffix}")
         
-        # 确保数据是4D张量
-        if len(self.input_data.shape) != 4:
-            raise ValueError(f"输入数据应为4D张量，得到: {self.input_data.shape}")
+        if self.input_data is None or self.input_data.ndim != 4:
+            raise ValueError("输入压力必须是包含工况和时间维度的 4D 张量")
+        if self.output_data is None:
+            self.output_data = self.input_data
+        if self.output_data.ndim != 4 or self.input_data.shape[:2] != self.output_data.shape[:2]:
+            raise ValueError("输入和输出压力的工况数和时间步数必须一致")
+        if self.use_time_sequence and self.sequence_length < 1:
+            raise ValueError("sequence_length must be positive")
         
         self.n_reynolds, self.n_timesteps, self.input_h, self.input_w = self.input_data.shape
         
         # 如果没有时间步信息，创建默认值
         if self.time_steps is None:
             self.time_steps = torch.arange(self.n_timesteps).float()
+        else:
+            self.time_steps = torch.as_tensor(self.time_steps)
+            if self.time_steps.shape not in ((self.n_timesteps,), (self.n_reynolds, self.n_timesteps)):
+                raise ValueError("time_steps must have shape (time,) or (cases, time)")
         
         print(f"数据加载完成:")
         print(f"  Reynolds数量: {self.n_reynolds}")
         print(f"  时间步数: {self.n_timesteps}")
         print(f"  输入尺寸: {self.input_h}×{self.input_w}")
-        if hasattr(self, 'output_data'):
-            print(f"  输出尺寸: {self.output_data.shape[-2]}×{self.output_data.shape[-1]}")
+        print(f"  输出尺寸: {self.output_data.shape[-2]}×{self.output_data.shape[-1]}")
     
     def _calculate_samples(self):
         """计算总样本数"""
@@ -114,54 +127,28 @@ class ReynoldsFlowDataset(Dataset):
             output_flat: 展平的输出压力场 (output_size²,)
             time_step: 对应的时间步
         """
-        if self.use_time_sequence:
-            # 时间序列模式
-            reynolds_idx = idx // self.samples_per_reynolds
-            seq_start_idx = idx % self.samples_per_reynolds
-            
-            # 获取输入序列
-            input_seq = self.input_data[
-                reynolds_idx, 
-                seq_start_idx:seq_start_idx + self.sequence_length
-            ]  # (sequence_length, H, W)
-            
-            # 获取目标（序列的最后一个时间步）
-            target_time_idx = seq_start_idx + self.sequence_length - 1
-            time_step = self.time_steps[target_time_idx]
-            
-            # 使用序列的最后一帧作为输入（或可以修改为使用整个序列）
-            input_pressure = input_seq[-1]  # (H, W)
-            
-        else:
-            # 单时间步模式
-            reynolds_idx = idx // self.n_timesteps
-            time_idx = idx % self.n_timesteps
-            
-            input_pressure = self.input_data[reynolds_idx, time_idx]  # (H, W)
-            time_step = self.time_steps[time_idx]
-        
-        # 获取对应的输出数据
-        if hasattr(self, 'output_data') and self.output_data is not None:
-            if self.use_time_sequence:
-                output_pressure = self.output_data[reynolds_idx, target_time_idx]
-            else:
-                output_pressure = self.output_data[reynolds_idx, time_idx]
-        else:
-            # 如果没有分离的输出数据，使用输入数据
-            output_pressure = input_pressure
-        
+        # Sequence mode predicts at the last frame of each valid window.
+        reynolds_idx, time_idx = self.get_reynolds_info(idx)
+        input_pressure = self.input_data[reynolds_idx, time_idx]
+        time_step = (self.time_steps[time_idx] if self.time_steps.ndim == 1
+                     else self.time_steps[reynolds_idx, time_idx])
+        output_pressure = self.output_data[reynolds_idx, time_idx]
+
         # 数据变换
         if self.transform:
             input_pressure, output_pressure = self.transform((input_pressure, output_pressure))
         
         # 展平数据
-        input_flat = input_pressure.view(-1)  # (input_size²,)
-        output_flat = output_pressure.view(-1)  # (output_size²,)
+        input_flat = input_pressure.reshape(-1)  # (input_size²,)
+        output_flat = output_pressure.reshape(-1)  # (output_size²,)
         
-        return input_flat, output_flat, time_step.item() if hasattr(time_step, 'item') else float(time_step)
+        return input_flat, output_flat, time_step.item()
     
     def get_reynolds_info(self, idx: int) -> Tuple[int, int]:
         """获取样本对应的Reynolds数索引和时间步索引"""
+        if not -self.total_samples <= idx < self.total_samples:
+            raise IndexError(idx)
+        idx %= self.total_samples
         if self.use_time_sequence:
             reynolds_idx = idx // self.samples_per_reynolds
             seq_start_idx = idx % self.samples_per_reynolds
@@ -174,7 +161,7 @@ class ReynoldsFlowDataset(Dataset):
     
     def get_spatial_dimensions(self) -> Tuple[int, int, int, int]:
         """获取空间维度信息"""
-        output_h, output_w = self.output_data.shape[-2:] if hasattr(self, 'output_data') else (self.input_h, self.input_w)
+        output_h, output_w = self.output_data.shape[-2:]
         return self.input_h, self.input_w, output_h, output_w
 
 

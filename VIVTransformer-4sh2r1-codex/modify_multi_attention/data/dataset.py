@@ -24,16 +24,23 @@ class PressureDataset(Dataset):
             merged_file_path: Path to the .pt file containing the data.
             transform: Optional transform to be applied on a sample.
         """
-        self.data = torch.load(merged_file_path)
+        self.data = torch.load(merged_file_path, map_location="cpu")
         self.in_pressures = self.data["in_pressure"]
         self.pressures = self.data["pressure"]
-        self.time_steps = np.array(self.data["time_steps"])
+        self.time_steps = np.asarray(self.data["time_steps"])
         self.transform = transform
 
-        if len(self.time_steps.shape) == 1:
-            self.time_steps = np.array([self.time_steps] * len(self.in_pressures))
+        if self.in_pressures.ndim < 2 or self.pressures.shape[:2] != self.in_pressures.shape[:2]:
+            raise ValueError("Input and target pressures must share case and time dimensions")
+        cases, self.steps_per_case = self.in_pressures.shape[:2]
+        shape = (cases, self.steps_per_case)
+        if self.time_steps.shape == (self.steps_per_case,):
+            # All cases share this time axis. Avoid allocating a copy per case.
+            self.time_steps = np.broadcast_to(self.time_steps, shape)
+        elif self.time_steps.shape != shape:
+            raise ValueError(f"Expected time_steps shape {(self.steps_per_case,)} or {shape}")
 
-        self.num_samples = len(self.in_pressures) * len(self.in_pressures[0])
+        self.num_samples = cases * self.steps_per_case
 
     def __len__(self) -> int:
         return self.num_samples
@@ -50,18 +57,19 @@ class PressureDataset(Dataset):
             - The ground truth pressure tensor.
             - The corresponding time step.
         """
-        reynolds_idx = idx // len(self.in_pressures[0])
-        time_step_idx = idx % len(self.in_pressures[0])
+        if not -self.num_samples <= idx < self.num_samples:
+            raise IndexError(idx)
+        reynolds_idx, time_step_idx = divmod(idx, self.steps_per_case)
 
         in_press = self.in_pressures[reynolds_idx, time_step_idx]
         pressure = self.pressures[reynolds_idx, time_step_idx]
-        time_step = self.time_steps[reynolds_idx][time_step_idx]
+        time_step = self.time_steps[reynolds_idx, time_step_idx]
 
         # Reshape to 2D before transform
-        in_press_2d = in_press.view(20, 20)
-        pressure_2d = pressure.view(200, 200)
-
-
+        in_press_2d = in_press.reshape(20, 20)
+        pressure_2d = pressure.reshape(200, 200)
+        if self.transform is not None:
+            in_press_2d, pressure_2d = self.transform((in_press_2d, pressure_2d))
 
         # Flatten after transform
         in_press_flat = in_press_2d.reshape(-1)

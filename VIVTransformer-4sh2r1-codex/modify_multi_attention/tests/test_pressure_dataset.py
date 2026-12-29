@@ -116,3 +116,112 @@ def test_reynolds_input_only_and_invalid_sequence(tmp_path):
     assert torch.equal(x, y)
     with pytest.raises(ValueError, match="sequence_length"):
         ReynoldsFlowDataset(path, use_time_sequence=True, sequence_length=0)
+
+
+def _reynolds_file(path):
+    x = torch.arange(2 * 5 * 8 * 8, dtype=torch.float32).reshape(2, 5, 8, 8)
+    y = torch.arange(2 * 5 * 48 * 64, dtype=torch.float32).reshape(2, 5, 48, 64)
+    data = dict(input_pressure=x, output_pressure=y, time_steps=torch.arange(10).reshape(2, 5),
+                reynolds_numbers=torch.tensor([125, 250]))
+    if path.suffix == ".h5":
+        import h5py
+
+        with h5py.File(path, "w") as h:
+            for name, values in data.items():
+                h.create_dataset(name, data=values.numpy(), compression="gzip")
+    else:
+        torch.save(data, path)
+
+
+@pytest.mark.parametrize("extension", ["h5", "pt"])
+def test_low_memory_matches_eager_across_spawn(tmp_path, extension):
+    import inspect
+    import pickle
+    from data.reynolds_dataset import ReynoldsFlowDataset
+
+    path = tmp_path / ("cases." + extension)
+    _reynolds_file(path)
+    options = dict(use_time_sequence=True, sequence_length=3)
+    eager = ReynoldsFlowDataset(path, **options)
+    streamed = ReynoldsFlowDataset(path, low_memory=True, **options)
+    assert len(eager) == len(streamed) == 6
+    assert streamed.get_spatial_dimensions() == (8, 8, 48, 64)
+    assert list(streamed.reynolds_numbers) == [125, 250]
+    for i in [-1, 0, 3, 1, 2, 4, 5]:
+        torch.testing.assert_close(streamed[i], eager[i])
+    if extension == "h5" or "mmap" in inspect.signature(torch.load).parameters:
+        assert len(pickle.dumps(streamed)) < 8192
+    loader = torch.utils.data.DataLoader(
+        streamed, batch_size=2, num_workers=1, multiprocessing_context="spawn"
+    )
+    batches = list(loader)
+    assert len(batches) == 3
+    for batch, expected in zip(batches, torch.utils.data.DataLoader(eager, batch_size=2)):
+        torch.testing.assert_close(batch, expected)
+    streamed.close()
+    torch.testing.assert_close(streamed[2], eager[2])
+    streamed.close()
+
+
+def test_low_memory_hdf5_only_reads_requested_frames(tmp_path, monkeypatch):
+    import h5py
+    from data.dataloader import get_adaptive_loaders
+
+    path = tmp_path / "cases.h5"
+    _reynolds_file(path)
+    reads = []
+    original = h5py.Dataset.__getitem__
+
+    def record(field, selection, *args, **kwargs):
+        if field.name in ("/input_pressure", "/output_pressure"):
+            reads.append((field.name, selection))
+        return original(field, selection, *args, **kwargs)
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", record)
+    config = {"reynolds_data": {"enabled": True, "path": str(path), "low_memory": True},
+              "data": {"batch_size": 1, "num_workers": 0}}
+    train, val, test = get_adaptive_loaders(config)
+    ds = train.dataset.dataset
+    assert ds is val.dataset.dataset is test.dataset.dataset
+    assert reads == []
+    assert ds[6][2] == 6
+    assert reads == [("/input_pressure", (1, 1)), ("/output_pressure", (1, 1))]
+    ds.close()
+
+
+def test_low_memory_legacy_pt_matches_default_loader(tmp_path):
+    import pickle
+    from data.reynolds_dataset import ReynoldsFlowDataset
+
+    path = tmp_path / "legacy.pt"
+    values = torch.arange(12).reshape(1, 3, 2, 2)
+    torch.save(values, path, _use_new_zipfile_serialization=False)
+    # Some PyTorch versions reject non-ZIP checkpoints with the default
+    # weights-only loader. Preserve that policy even in low-memory mode.
+    try:
+        torch.load(path, map_location="cpu")
+    except pickle.UnpicklingError:
+        with pytest.raises(pickle.UnpicklingError):
+            ReynoldsFlowDataset(path, low_memory=True)
+        return
+    ds = ReynoldsFlowDataset(path, low_memory=True)
+    x, y, t = ds[-1]
+    assert t == 2
+    torch.testing.assert_close(x, values[0, -1].flatten())
+    torch.testing.assert_close(y, x)
+
+
+def test_load_without_mmap_keyword_support(tmp_path, monkeypatch):
+    from data.reynolds_dataset import ReynoldsFlowDataset
+
+    path = tmp_path / "plain.pt"
+    values = torch.arange(12).reshape(1, 3, 2, 2)
+    torch.save(values, path)
+    original = torch.load
+
+    def load(path, map_location):
+        return original(path, map_location=map_location)
+
+    monkeypatch.setattr(torch, "load", load)
+    ds = ReynoldsFlowDataset(path, low_memory=True)
+    torch.testing.assert_close(ds[0][0], values[0, 0].flatten())

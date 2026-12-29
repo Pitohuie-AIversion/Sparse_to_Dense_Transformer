@@ -29,6 +29,7 @@ data:
 
 # 雷诺数（4D）数据集配置（如果使用该数据集，按需开启/调整）
 reynolds_data:
+  low_memory: true            # HDF5 逐帧读取，新版 PT 尽量使用内存映射。训练期间请勿替换数据文件。
   enabled: true               # 是否启用此数据源
   path: X:/2025/Graduation_project/simulation_results/merged_all_pressures_separated_normalized.pt  # 数据路径
   use_time_sequence: false    # 是否使用时间序列输入

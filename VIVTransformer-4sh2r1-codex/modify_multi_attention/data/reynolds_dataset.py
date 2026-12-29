@@ -3,8 +3,11 @@ Reynolds流场数据集适配器
 将4D张量数据 [reynolds_cases, time_steps, height, width] 转换为模型可用格式
 """
 
+import inspect
+import os
+import zipfile
+
 import torch
-import numpy as np
 from torch.utils.data import Dataset
 from typing import Tuple, Optional, Callable
 import h5py
@@ -24,7 +27,8 @@ class ReynoldsFlowDataset(Dataset):
         output_size: int = 200,
         transform: Optional[Callable] = None,
         use_time_sequence: bool = False,
-        sequence_length: int = 5
+        sequence_length: int = 5,
+        low_memory: bool = False,
     ):
         """
         Args:
@@ -34,8 +38,20 @@ class ReynoldsFlowDataset(Dataset):
             transform: 数据变换函数
             use_time_sequence: 是否使用时间序列预测
             sequence_length: 时间序列长度
+            low_memory: HDF5 仅读取当前帧，支持 mmap 的 PyTorch 按需映射新版 PT 文件。
+                此模式下源文件须保持不变。按帧读取 HDF5 时不保留完整压力张量，
+                可用 get_spatial_dimensions 查询网格尺寸。
         """
-        self.data_path = Path(data_path)
+        self.data_path = Path(data_path).absolute()
+        self._stream_h5 = low_memory and self.data_path.suffix == ".h5"
+        self._mmap_pt = (
+            low_memory
+            and self.data_path.suffix == ".pt"
+            and "mmap" in inspect.signature(torch.load).parameters
+            and zipfile.is_zipfile(self.data_path)
+        )
+        self._reader = None
+        self._reader_pid = None
         self.input_size = input_size
         self.output_size = output_size
         self.transform = transform
@@ -54,7 +70,8 @@ class ReynoldsFlowDataset(Dataset):
         self.reynolds_numbers = None
         if self.data_path.suffix == '.pt':
             # PyTorch tensor文件
-            data = torch.load(self.data_path, map_location="cpu")
+            options = {"mmap": True} if self._mmap_pt else {}
+            data = torch.load(self.data_path, map_location="cpu", **options)
             if isinstance(data, dict):
                 # 假设数据保存为字典格式
                 self.input_data = data.get('input_pressure', data.get('in_pressure'))
@@ -69,8 +86,13 @@ class ReynoldsFlowDataset(Dataset):
         elif self.data_path.suffix == '.h5':
             # HDF5文件
             with h5py.File(self.data_path, 'r') as f:
-                self.input_data = torch.from_numpy(f['input_pressure'][:])
-                self.output_data = torch.from_numpy(f['output_pressure'][:])
+                if self._stream_h5:
+                    input_shape = f["input_pressure"].shape
+                    output_shape = f["output_pressure"].shape
+                    self.input_data = self.output_data = None
+                else:
+                    self.input_data = torch.from_numpy(f["input_pressure"][:])
+                    self.output_data = torch.from_numpy(f["output_pressure"][:])
                 # Metadata must outlive the file, including in spawned workers.
                 if "reynolds_numbers" in f:
                     self.reynolds_numbers = f["reynolds_numbers"][()]
@@ -79,16 +101,22 @@ class ReynoldsFlowDataset(Dataset):
         else:
             raise ValueError(f"不支持的文件格式: {self.data_path.suffix}")
         
-        if self.input_data is None or self.input_data.ndim != 4:
+        if not self._stream_h5:
+            if self.input_data is None:
+                raise ValueError("缺少输入压力数据")
+            if self.output_data is None:
+                self.output_data = self.input_data
+            input_shape = self.input_data.shape
+            output_shape = self.output_data.shape
+        if len(input_shape) != 4:
             raise ValueError("输入压力必须是包含工况和时间维度的 4D 张量")
-        if self.output_data is None:
-            self.output_data = self.input_data
-        if self.output_data.ndim != 4 or self.input_data.shape[:2] != self.output_data.shape[:2]:
+        if len(output_shape) != 4 or input_shape[:2] != output_shape[:2]:
             raise ValueError("输入和输出压力的工况数和时间步数必须一致")
         if self.use_time_sequence and self.sequence_length < 1:
             raise ValueError("sequence_length must be positive")
         
-        self.n_reynolds, self.n_timesteps, self.input_h, self.input_w = self.input_data.shape
+        self.n_reynolds, self.n_timesteps, self.input_h, self.input_w = input_shape
+        self.output_h, self.output_w = output_shape[-2:]
         
         # 如果没有时间步信息，创建默认值
         if self.time_steps is None:
@@ -102,8 +130,43 @@ class ReynoldsFlowDataset(Dataset):
         print(f"  Reynolds数量: {self.n_reynolds}")
         print(f"  时间步数: {self.n_timesteps}")
         print(f"  输入尺寸: {self.input_h}×{self.input_w}")
-        print(f"  输出尺寸: {self.output_data.shape[-2]}×{self.output_data.shape[-1]}")
+        print(f"  输出尺寸: {self.output_h}×{self.output_w}")
     
+    def close(self):
+        """Release the current process's HDF5 reader. Later reads reopen it."""
+        if self._reader is not None:
+            self._reader.close()
+            self._reader = None
+            self._reader_pid = None
+
+    def __getstate__(self):
+        # A spawned worker must not inherit an open h5py handle or receive
+        # a serialized copy of a file-backed tensor.
+        state = vars(self).copy()
+        state["_reader"] = state["_reader_pid"] = None
+        if self._mmap_pt:
+            for field in ("input_data", "output_data", "time_steps", "reynolds_numbers"):
+                state.pop(field, None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if self._mmap_pt:
+            self._load_data()
+
+    def _read_pair(self, case, step):
+        if not self._stream_h5:
+            return self.input_data[case, step], self.output_data[case, step]
+        pid = os.getpid()
+        if self._reader is None or self._reader_pid != pid:
+            self.close()
+            self._reader = h5py.File(self.data_path, "r")
+            self._reader_pid = pid
+        return (
+            torch.from_numpy(self._reader["input_pressure"][case, step]),
+            torch.from_numpy(self._reader["output_pressure"][case, step]),
+        )
+
     def _calculate_samples(self):
         """计算总样本数"""
         if self.use_time_sequence:
@@ -129,10 +192,9 @@ class ReynoldsFlowDataset(Dataset):
         """
         # Sequence mode predicts at the last frame of each valid window.
         reynolds_idx, time_idx = self.get_reynolds_info(idx)
-        input_pressure = self.input_data[reynolds_idx, time_idx]
+        input_pressure, output_pressure = self._read_pair(reynolds_idx, time_idx)
         time_step = (self.time_steps[time_idx] if self.time_steps.ndim == 1
                      else self.time_steps[reynolds_idx, time_idx])
-        output_pressure = self.output_data[reynolds_idx, time_idx]
 
         # 数据变换
         if self.transform:
@@ -161,8 +223,7 @@ class ReynoldsFlowDataset(Dataset):
     
     def get_spatial_dimensions(self) -> Tuple[int, int, int, int]:
         """获取空间维度信息"""
-        output_h, output_w = self.output_data.shape[-2:]
-        return self.input_h, self.input_w, output_h, output_w
+        return self.input_h, self.input_w, self.output_h, self.output_w
 
 
 def create_reynolds_loaders(

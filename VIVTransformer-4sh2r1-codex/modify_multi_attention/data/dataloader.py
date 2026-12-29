@@ -249,6 +249,7 @@ def get_adaptive_loaders(
             input_size=input_size,
             output_size=output_size,
             sequence_length=sequence_length,
+            low_memory=reynolds_cfg.get("low_memory", False),
             num_workers=num_workers,
             pin_memory=pin_memory,
             prefetch_factor=prefetch_factor,

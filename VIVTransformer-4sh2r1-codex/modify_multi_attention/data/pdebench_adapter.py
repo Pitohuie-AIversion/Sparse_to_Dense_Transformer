@@ -10,7 +10,6 @@ from torch.utils.data import Dataset, DataLoader
 from typing import Optional, Tuple, List, Dict, Any, Union
 from pathlib import Path
 import logging
-from sklearn.preprocessing import StandardScaler, MinMaxScaler
 
 
 class PDEBenchDataset(Dataset):

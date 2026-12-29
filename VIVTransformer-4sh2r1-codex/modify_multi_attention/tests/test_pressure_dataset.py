@@ -225,3 +225,93 @@ def test_load_without_mmap_keyword_support(tmp_path, monkeypatch):
     monkeypatch.setattr(torch, "load", load)
     ds = ReynoldsFlowDataset(path, low_memory=True)
     torch.testing.assert_close(ds[0][0], values[0, 0].flatten())
+
+
+@pytest.mark.parametrize("size", [0, (-1, 128), [128, 0]])
+def test_pressure_augmentation_rejects_nonpositive_crops(size):
+    from data.transforms import PressureAugmentation
+
+    with pytest.raises(ValueError, match="positive"):
+        PressureAugmentation(size)
+
+
+def test_pressure_augmentation_accepts_square_and_iterable_sizes():
+    from data.transforms import PressureAugmentation
+
+    assert PressureAugmentation(128).crop.output_size == (128, 128)
+    assert PressureAugmentation(iter((80, 128))).crop.output_size == (80, 128)
+
+
+@pytest.mark.parametrize("turns", [0, 1])
+def test_paired_crop_samples_one_physical_window(monkeypatch, turns):
+    from data.transforms import PressureAugmentation
+
+    aug = PressureAugmentation([128, 128])
+    aug.flip.p = 0
+    aug.noise.std = 0
+    monkeypatch.setattr("random.randint", lambda a, b: turns)
+    origins = iter((19, 29))
+    monkeypatch.setattr(torch, "randint", lambda *args: torch.tensor([next(origins)]))
+    # Values encode physical x at cell centres on the same 200-unit domain.
+    fields = [(torch.arange(n) + 0.5).expand(n, n) * (200 / n) for n in (20, 200)]
+    for n, field in zip((20, 200), aug(fields)):
+        pos = (torch.arange(n) + 0.5) * (128 / n)
+        expected = 29 + pos[None, :] if turns == 0 else 200 - (19 + pos[:, None])
+        torch.testing.assert_close(field, expected.expand(n, n), rtol=1e-6, atol=3e-5)
+
+
+@pytest.mark.parametrize("extension", ["h5", "pt"])
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_reynolds_augmentation_is_train_only(tmp_path, extension, low_memory):
+    from data.dataloader import get_adaptive_loaders
+
+    path = tmp_path / ("cases." + extension)
+    _reynolds_file(path)
+    cfg = {
+        "reynolds_data": {"enabled": True, "path": str(path), "low_memory": low_memory},
+        "data": {"batch_size": 2, "num_workers": 0, "use_augmentation": True, "crop_size": [32, 32]},
+    }
+    torch.manual_seed(42)
+    train, val, test = get_adaptive_loaders(cfg)
+    torch.manual_seed(42)
+    plain = get_adaptive_loaders(cfg, use_augmentation=False)
+    base = val.dataset.dataset
+    augmented = train.dataset.dataset
+    try:
+        assert augmented.transform is not None
+        assert base is test.dataset.dataset and base.transform is None
+        assert plain[0].dataset.dataset.transform is None
+        if base.input_data is not None:
+            assert augmented.input_data is base.input_data
+            assert augmented.output_data is base.output_data
+        for loader, original in zip((train, val, test), plain):
+            assert loader.dataset.indices == original.dataset.indices
+            x, y, t = loader.dataset[0]
+            x0, y0, t0 = original.dataset[0]
+            assert t == t0
+            if loader is train:
+                assert not torch.equal(x, x0)
+                assert (x.shape, y.shape) == (x0.shape, y0.shape)
+            else:
+                torch.testing.assert_close((x, y), (x0, y0), rtol=0, atol=0)
+    finally:
+        for loader in (train, val, test, *plain):
+            loader.dataset.dataset.close()
+
+
+def test_retry_reuses_original_splits_and_transforms(tmp_path):
+    from data.dataloader import get_adaptive_loaders, rebatch_loaders
+
+    path = tmp_path / "cases.pt"
+    _reynolds_file(path)
+    cfg = {"reynolds_data": {"enabled": True, "path": str(path), "low_memory": True},
+           "data": {"batch_size": 4, "num_workers": 0, "use_augmentation": True}}
+    original = get_adaptive_loaders(cfg)
+    retry = rebatch_loaders(original, batch_size=1)
+    for before, after in zip(original, retry):
+        assert before.batch_size == 4 and after.batch_size == 1
+        assert before.dataset is after.dataset
+        assert before.sampler is after.sampler
+        assert before.collate_fn is after.collate_fn
+        assert before.drop_last == after.drop_last
+        assert sorted(batch[2].item() for batch in after) == sorted(before.dataset.indices)

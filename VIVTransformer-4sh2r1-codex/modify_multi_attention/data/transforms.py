@@ -1,6 +1,7 @@
 from typing import Tuple
 
 import torch
+import torch.nn.functional as F
 import random
 import numpy as np
 
@@ -122,6 +123,15 @@ class RandomCrop:
             assert len(output_size) == 2
             self.output_size = output_size
 
+    def window(self, height, width):
+        """Sample a rectangle in target pixel coordinates."""
+        h, w = self.output_size
+        if h > height or w > width:
+            return None
+        top = torch.randint(0, height - h + 1, (1,)).item()
+        left = torch.randint(0, width - w + 1, (1,)).item()
+        return top, left, h, w
+
     def __call__(
         self, sample: Tuple[torch.Tensor, torch.Tensor]
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -136,16 +146,10 @@ class RandomCrop:
         in_press, pressure = sample
         h_p, w_p = pressure.shape[-2:]  # 使用 pressure 作为基准
         h_i, w_i = in_press.shape[-2:]
-        new_h, new_w = self.output_size
-
-        if h_p < new_h or w_p < new_w:
-            # 如果输出尺寸大于 pressure 尺寸，可以进行填充或直接返回
-            # 这里选择直接返回，或者可以实现一个 Pad transform
+        window = self.window(h_p, w_p)
+        if window is None:
             return in_press, pressure
-
-        # 计算 pressure 的裁切位置
-        top = torch.randint(0, h_p - new_h + 1, (1,)).item()
-        left = torch.randint(0, w_p - new_w + 1, (1,)).item()
+        top, left, new_h, new_w = window
 
         # 裁切 pressure
         pressure_cropped = pressure[..., top: top + new_h, left: left + new_w]
@@ -194,17 +198,35 @@ class PressureAugmentation:
         self.flip = RandomFlip()
         self.rotate = RandomRotate()
         self.noise = AddGaussianNoise(std=0.01)
-        self.crop = RandomCrop(tuple(crop_size)) if crop_size is not None else None
+        if crop_size is not None:
+            crop_size = (crop_size, crop_size) if isinstance(crop_size, int) else tuple(crop_size)
+            if len(crop_size) != 2 or any(side <= 0 for side in crop_size):
+                raise ValueError("crop_size must specify two positive dimensions")
+        self.crop = RandomCrop(crop_size) if crop_size is not None else None
+
+    @staticmethod
+    def _resample(field, shape, affine):
+        # Both grids use the same physical window, even when e.g. 128 target
+        # pixels span 12.8 input cells. Never round those edges independently.
+        if field.dtype not in (torch.float32, torch.float64):
+            field = field.float()
+        grid = F.affine_grid(field.new_tensor([affine]), (1, 1, *shape), align_corners=False)
+        return F.grid_sample(
+            field[None, None], grid, mode="bilinear", padding_mode="border", align_corners=False
+        )[0, 0]
 
     def __call__(self, sample):
         pair = self.rotate(self.flip(sample))
-        if self.crop is not None:
-            # The fixed-size pressure model requires the same dimensions on
-            # train, validation and test splits even when a crop is requested.
+        height, width = pair[1].shape[-2:]
+        window = self.crop.window(height, width) if self.crop is not None else None
+        if window is not None or pair[1].shape != sample[1].shape:
+            top, left, h, w = window or (0, 0, height, width)
+            affine = (
+                (w / width, 0, (2 * left + w) / width - 1),
+                (0, h / height, (2 * top + h) / height - 1),
+            )
             pair = tuple(
-                torch.nn.functional.interpolate(
-                    field[None, None], size=original.shape[-2:], mode="bilinear", align_corners=False
-                )[0, 0]
-                for field, original in zip(self.crop(pair), sample)
+                self._resample(field, original.shape[-2:], affine)
+                for field, original in zip(pair, sample)
             )
         return self.noise(pair)

@@ -22,6 +22,18 @@ class CustomSubset(Subset):
         super().__init__(dataset, indices)
 
 
+def rebatch_loaders(loaders, batch_size):
+    """Retry with the same splits and samplers, without a second pool of workers."""
+    return tuple(
+        DataLoader(
+            loader.dataset, batch_size=batch_size, sampler=loader.sampler,
+            collate_fn=loader.collate_fn, drop_last=loader.drop_last,
+            pin_memory=loader.pin_memory, generator=loader.generator, num_workers=0,
+        )
+        for loader in loaders
+    )
+
+
 def collate_fn(batch: List[Optional[Any]]) -> Optional[Any]:
     """Custom collate function to filter out None samples from a batch.
 
@@ -231,7 +243,10 @@ def get_adaptive_loaders(
     reynolds_cfg = config.get('reynolds_data', {})
     if reynolds_cfg.get('enabled', False):
         data_path = reynolds_cfg.get('path') or config.get('data', {}).get('path')
-        batch_size = config.get('data', {}).get('batch_size', 128)
+        data_cfg = config.get("data", {})
+        batch_size = kwargs.get("batch_size") or data_cfg.get("batch_size", 128)
+        augment = kwargs.get("use_augmentation", data_cfg.get("use_augmentation", False))
+        crop_size = kwargs.get("crop_size", data_cfg.get("crop_size"))
         use_time_sequence = reynolds_cfg.get('use_time_sequence', False)
         input_size = reynolds_cfg.get('input_size', 20)
         output_size = reynolds_cfg.get('output_size', 200)
@@ -250,6 +265,7 @@ def get_adaptive_loaders(
             output_size=output_size,
             sequence_length=sequence_length,
             low_memory=reynolds_cfg.get("low_memory", False),
+            train_transform=transforms.PressureAugmentation(crop_size) if augment else None,
             num_workers=num_workers,
             pin_memory=pin_memory,
             prefetch_factor=prefetch_factor,

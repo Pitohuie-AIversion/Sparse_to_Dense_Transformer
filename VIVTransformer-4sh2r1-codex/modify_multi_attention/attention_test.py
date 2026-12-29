@@ -11,7 +11,7 @@ import torch
 from .utils.config import load_config
 from .utils.system import create_timestamped_dir, set_cuda_memory_limit, apply_performance_optimizations
 
-from .data.dataloader import get_adaptive_loaders
+from .data.dataloader import get_adaptive_loaders, rebatch_loaders
 from .mymodels.transformer import (
     TransformerFlowReconstructionModel,
 )
@@ -195,8 +195,9 @@ def run_attention_trial(attn_type, cfg, loaders, device, parent_dir):
                 cfg_small_data = dict(cfg_small.get("data", {}))
                 cfg_small_data["batch_size"] = 1
                 cfg_small["data"] = cfg_small_data
-                small_loaders = get_adaptive_loaders(cfg_small, batch_size=1)
-                small_train_loader, small_valid_loader, small_test_loader = small_loaders
+                small_train_loader, small_valid_loader, small_test_loader = rebatch_loaders(
+                    (train_loader, valid_loader, test_loader), batch_size=1
+                )
                 
                 # 重新构建模型并训练
                 model = create_model(cfg_small, attn_type, device)

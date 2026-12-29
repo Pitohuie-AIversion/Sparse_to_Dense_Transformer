@@ -6,6 +6,7 @@ Reynolds流场数据集适配器
 import inspect
 import os
 import zipfile
+from copy import copy
 
 import torch
 from torch.utils.data import Dataset
@@ -149,6 +150,14 @@ class ReynoldsFlowDataset(Dataset):
                 state.pop(field, None)
         return state
 
+    def __copy__(self):
+        # A training view in the same process can share mapped tensors. Only
+        # spawned workers need to reload them. Keep HDF5 handles independent.
+        view = type(self).__new__(type(self))
+        view.__dict__ = vars(self).copy()
+        view._reader = view._reader_pid = None
+        return view
+
     def __setstate__(self, state):
         self.__dict__.update(state)
         if self._mmap_pt:
@@ -232,6 +241,7 @@ def create_reynolds_loaders(
     train_ratio: float = 0.7,
     val_ratio: float = 0.2,
     use_time_sequence: bool = False,
+    train_transform: Optional[Callable] = None,
     **kwargs
 ) -> Tuple:
     """创建Reynolds数据的训练、验证、测试加载器"""
@@ -263,6 +273,9 @@ def create_reynolds_loaders(
     train_dataset, val_dataset, test_dataset = random_split(
         dataset, [train_size, val_size, test_size]
     )
+    if train_transform is not None:
+        train_dataset.dataset = copy(dataset)
+        train_dataset.dataset.transform = train_transform
     
     # 创建数据加载器 (Windows兼容性：默认num_workers=0；若需要可根据机器配置调大并设置 persistent_workers=True)
     # 上方已通过 kwargs.pop 提取了 DataLoader 相关参数: num_workers, pin_memory, prefetch_factor, persistent_workers

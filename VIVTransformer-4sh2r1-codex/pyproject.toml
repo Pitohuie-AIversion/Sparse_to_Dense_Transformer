@@ -253,7 +253,7 @@ python_files = ["test_*.py", "*_test.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
 markers = [
-    "slow: marks tests as slow (deselect with '-m "not slow"')",
+    "slow: marks tests as slow (deselect with -m 'not slow')",
     "integration: marks tests as integration tests",
     "unit: marks tests as unit tests",
     "gpu: marks tests that require GPU",
@@ -291,8 +291,8 @@ exclude_lines = [
     "raise NotImplementedError",
     "if 0:",
     "if __name__ == .__main__.:",
-    "class .*\bProtocol\):",
-    "@(abc\.)?abstractmethod",
+    'class .*\bProtocol\):',
+    '@(abc\.)?abstractmethod',
 ]
 ignore_errors = true
 show_missing = true
@@ -378,8 +378,8 @@ pre-summary-space = false
 [tool.pydocstyle]
 inherit = false
 ignore = ["D100", "D101", "D102", "D103", "D104", "D105", "D107", "D203", "D213"]
-match = "(?!test_).*\.py"
-match-dir = "(?!tests)[^\.].*"
+match = '(?!test_).*\.py'
+match-dir = '(?!tests)[^\.].*'
 
 # Pre-commit hooks 配置参考
 # 创建 .pre-commit-config.yaml 文件
